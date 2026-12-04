@@ -92,7 +92,7 @@ class HttpTests(unittest.TestCase):
         request = self.request("/")
         request.full_url = self.url.split("/v1/")[0] + "/"
         with urllib.request.urlopen(request) as response:
-            body = json.load(response); self.assertEqual(body["service"], "github-download-hub")
+            body = response.read().decode("utf-8"); self.assertIn("GitHub Download Hub", body); self.assertIn("缓存仓库", body)
     def test_authenticated_cache_stats(self):
         with urllib.request.urlopen(self.request("/cache")) as response:
             body = json.load(response); self.assertEqual(body["entries"], 1); self.assertGreater(body["bytes"], 0)
