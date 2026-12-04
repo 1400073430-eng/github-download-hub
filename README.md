@@ -7,6 +7,7 @@ An intentionally small **read-only** HTTP service for an OpenVPN/private network
 - HTTP Basic authentication on every endpoint.
 - Accepts only canonical `https://github.com/owner/repository` repository URLs; acquisition is fixed to GitHub's `codeload.github.com`, rather than a caller-controlled host.
 - Downloads and extracts GitHub ZIP archives into a private cache with hard configured download, extracted-content, file-count, read, search, and export limits.
+- Keeps the cache within a configured capacity; expired entries are removed first and then the oldest cached entries are evicted as necessary.
 - Rejects traversal paths, symlinks, unexpected archive layouts, binary/oversized source reads, unsafe refs, and arbitrary remote URLs.
 - Lists directories, reads UTF-8 files, searches bounded text files, exports a cached source ZIP, and returns SHA-256 checksums.
 
@@ -56,6 +57,7 @@ All endpoints require HTTP Basic authentication. A caller should use an OpenVPN 
 | GET | `/v1/repositories/{id}/sha256?path=README.md` | File checksum |
 | GET | `/v1/repositories/{id}/archive` | Re-export cached content as ZIP |
 | GET | `/v1/health` | Authenticated health response |
+| GET | `/v1/cache` | Authenticated cache entry and capacity statistics |
 
 ## Private-network deployment guidance
 
@@ -65,6 +67,7 @@ All endpoints require HTTP Basic authentication. A caller should use an OpenVPN 
 4. Store a unique long password in an OS-protected environment file or secret store; do not commit it or pass it in a URL. Rotate it if disclosed.
 5. Run behind a maintained process supervisor/reverse proxy if availability, rate limiting, audit logging, or TLS termination is required. HTTP Basic credentials are only suitable inside the protected VPN path; TLS is still recommended where the VPN trust boundary is insufficient.
 6. Set a cache directory on a quota-controlled filesystem and choose limits appropriate to available disk. The defaults are 128 MiB download / ZIP export, 384 MiB extracted content, 10,000 files, and 1 MiB per source read.
+   Set `GDH_MAX_CACHE_BYTES` to cap the total on-disk cache (default: 1 GiB).
 
 Example systemd unit (adapt paths and account; review before enabling):
 

@@ -35,6 +35,7 @@ class HubError(Exception):
 @dataclass(frozen=True)
 class Settings:
     cache_dir: Path
+    max_cache_bytes: int = 1024 * 1024 * 1024
     max_download_bytes: int = 128 * 1024 * 1024
     max_extract_bytes: int = 384 * 1024 * 1024
     max_files: int = 10_000
@@ -92,6 +93,7 @@ class Cache:
         self.settings.cache_dir.mkdir(parents=True, exist_ok=True)
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
+        self._housekeeping_lock = threading.Lock()
 
     def _lock(self, key: str) -> threading.Lock:
         with self._locks_guard:
@@ -108,6 +110,45 @@ class Cache:
         if not root.is_dir():
             raise HubError(404, "repository not found")
         return root
+
+    def stats(self) -> dict[str, int]:
+        entries = self._entries()
+        return {"entries": len(entries), "bytes": sum(size for _, _, size in entries), "max_bytes": self.settings.max_cache_bytes}
+
+    def cleanup(self, protected_id: str | None = None) -> dict[str, int]:
+        """Evict expired entries first, then least-recently-refreshed entries."""
+        with self._housekeeping_lock:
+            entries = self._entries()
+            now = time.time()
+            removed = 0
+            total = sum(size for _, _, size in entries)
+            for directory, modified, size in entries:
+                if directory.name == protected_id or now - modified < self.settings.cache_ttl_seconds:
+                    continue
+                shutil.rmtree(directory, ignore_errors=True)
+                total -= size; removed += 1
+            if total > self.settings.max_cache_bytes:
+                for directory, _, size in sorted(self._entries(), key=lambda entry: entry[1]):
+                    if directory.name == protected_id:
+                        continue
+                    shutil.rmtree(directory, ignore_errors=True)
+                    total -= size; removed += 1
+                    if total <= self.settings.max_cache_bytes:
+                        break
+            return {"removed": removed, "bytes": max(total, 0)}
+
+    def _entries(self) -> list[tuple[Path, float, int]]:
+        entries = []
+        for directory in self.settings.cache_dir.iterdir():
+            if not directory.is_dir() or not re.fullmatch(r"[0-9a-f]{24}", directory.name):
+                continue
+            metadata = directory / "metadata.json"
+            source = directory / "source"
+            if not metadata.is_file() or not source.is_dir():
+                continue
+            size = sum(item.stat().st_size for item in directory.rglob("*") if item.is_file() and not item.is_symlink())
+            entries.append((directory, metadata.stat().st_mtime, size))
+        return entries
 
     def fetch(self, repository_url: str, ref: str) -> dict[str, str]:
         owner, repo = parse_repository(repository_url)
@@ -135,9 +176,13 @@ class Cache:
                 self._extract(archive, extracted)
                 result = {"id": key, "owner": owner, "repository": repo, "ref": ref}
                 (temporary / "metadata.json").write_text(json.dumps(result), "utf-8")
+                cached_bytes = sum(item.stat().st_size for item in temporary.rglob("*") if item.is_file() and not item.is_symlink())
+                if cached_bytes > self.settings.max_cache_bytes:
+                    raise HubError(413, "repository exceeds cache capacity")
                 if destination.exists():
                     shutil.rmtree(destination)
                 temporary.replace(destination)
+                self.cleanup(protected_id=key)
                 return result
             except Exception:
                 shutil.rmtree(temporary, ignore_errors=True)
@@ -258,6 +303,7 @@ class Handler(BaseHTTPRequestHandler):
             query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
             parts = parsed.path.split("/")
             if parsed.path == "/v1/health": self._json(200, {"status": "ok"}); return
+            if parsed.path == "/v1/cache": self._json(200, self.cache.stats()); return
             if len(parts) < 5 or parts[:3] != ["", "v1", "repositories"]: raise HubError(404, "not found")
             root = self.cache.root(parts[3]); action = parts[4]
             path = query.get("path", [""])[0]
@@ -317,7 +363,9 @@ def build_server(host: str, port: int, settings: Settings, username: str, passwo
 
 def main() -> None:
     username, password = os.getenv("GDH_USER", ""), os.getenv("GDH_PASSWORD", "")
-    settings = Settings(cache_dir=Path(os.getenv("GDH_CACHE_DIR", "./cache")))
+    cache_capacity = int(os.getenv("GDH_MAX_CACHE_BYTES", str(1024 * 1024 * 1024)))
+    if cache_capacity <= 0: raise ValueError("GDH_MAX_CACHE_BYTES must be positive")
+    settings = Settings(cache_dir=Path(os.getenv("GDH_CACHE_DIR", "./cache")), max_cache_bytes=cache_capacity)
     host, port = os.getenv("GDH_HOST", "127.0.0.1"), int(os.getenv("GDH_PORT", "8765"))
     server = build_server(host, port, settings, username, password)
     print(f"GitHub Download Hub listening on http://{host}:{port}")

@@ -54,6 +54,13 @@ class CacheTests(unittest.TestCase):
         data = archive({"o-r-main/../../escape": b"bad"})
         with patch("urllib.request.urlopen", return_value=FakeResponse(data)):
             with self.assertRaises(HubError): self.cache.fetch("https://github.com/o/r", "main")
+    def test_cleanup_evicts_expired_entry(self):
+        old = self.cache.settings.cache_dir / ("a" * 24)
+        (old / "source").mkdir(parents=True); (old / "source" / "old.txt").write_text("old")
+        metadata = old / "metadata.json"; metadata.write_text("{}")
+        old_time = __import__("time").time() - self.cache.settings.cache_ttl_seconds - 1
+        __import__("os").utime(metadata, (old_time, old_time))
+        self.assertEqual(self.cache.cleanup()["removed"], 1); self.assertFalse(old.exists())
 
 
 class HttpTests(unittest.TestCase):
@@ -67,6 +74,7 @@ class HttpTests(unittest.TestCase):
         (self.source / "lib").mkdir(parents=True)
         (self.source / "README.md").write_text("Hub documentation\n", encoding="utf-8")
         (self.source / "lib" / "app.py").write_text("print('Hub search target')\n", encoding="utf-8")
+        (self.source.parent / "metadata.json").write_text("{}", encoding="utf-8")
     def tearDown(self): self.server.shutdown(); self.server.server_close(); self.temp.cleanup()
     def test_requires_authentication(self):
         with self.assertRaises(urllib.error.HTTPError) as caught: urllib.request.urlopen(self.url)
@@ -75,6 +83,9 @@ class HttpTests(unittest.TestCase):
     def test_authenticated_health(self):
         token = base64.b64encode(b"user:secret").decode(); request = urllib.request.Request(self.url, headers={"Authorization": "Basic " + token})
         with urllib.request.urlopen(request) as response: self.assertEqual(json.load(response)["status"], "ok")
+    def test_authenticated_cache_stats(self):
+        with urllib.request.urlopen(self.request("/cache")) as response:
+            body = json.load(response); self.assertEqual(body["entries"], 1); self.assertGreater(body["bytes"], 0)
     def request(self, suffix):
         token = base64.b64encode(b"user:secret").decode()
         return urllib.request.Request(self.url.rsplit("/", 1)[0] + suffix, headers={"Authorization": "Basic " + token})
