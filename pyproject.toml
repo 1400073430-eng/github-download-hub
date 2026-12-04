@@ -1,0 +1,9 @@
+[project]
+name = "github-download-hub"
+version = "0.2.0"
+description = "Authenticated, read-only GitHub source cache for private networks"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

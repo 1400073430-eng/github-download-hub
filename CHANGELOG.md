@@ -1,0 +1,14 @@
+# Changelog
+
+## 0.2.0 - 2026-12-04
+
+- Rebuilt the standalone baseline around an authenticated, read-only HTTP API.
+- Added GitHub-only archive acquisition, bounded extraction, content cache, file tree,
+  bounded reads/search, ZIP export, and SHA-256 responses.
+- Added path traversal, archive traversal, symlink, SSRF-host, credential, and size guards.
+- Added unit and HTTP authentication tests plus OpenVPN-oriented deployment guidance.
+
+## 0.1.0
+
+- Prototype referenced in the originating conversation. Its ZIP was not available in this
+  checkout, so this release does not claim a line-by-line migration audit.
