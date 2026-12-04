@@ -7,6 +7,8 @@
   bounded reads/search, ZIP export, and SHA-256 responses.
 - Added path traversal, archive traversal, symlink, SSRF-host, credential, and size guards.
 - Added unit and HTTP authentication tests plus OpenVPN-oriented deployment guidance.
+- Added authenticated end-to-end tests for tree, file, checksum, search, ZIP export,
+  and traversal rejection, plus a GitHub Actions test matrix for Python 3.11-3.13.
 
 ## 0.1.0
 

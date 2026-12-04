@@ -62,6 +62,11 @@ class HttpTests(unittest.TestCase):
         self.server = build_server("127.0.0.1", 0, settings, "user", "secret")
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True); self.thread.start()
         self.url = f"http://127.0.0.1:{self.server.server_port}/v1/health"
+        self.repository_id = self.server.RequestHandlerClass.cache.repository_id("owner", "sample", "main")
+        self.source = self.server.RequestHandlerClass.cache.settings.cache_dir / self.repository_id / "source"
+        (self.source / "lib").mkdir(parents=True)
+        (self.source / "README.md").write_text("Hub documentation\n", encoding="utf-8")
+        (self.source / "lib" / "app.py").write_text("print('Hub search target')\n", encoding="utf-8")
     def tearDown(self): self.server.shutdown(); self.server.server_close(); self.temp.cleanup()
     def test_requires_authentication(self):
         with self.assertRaises(urllib.error.HTTPError) as caught: urllib.request.urlopen(self.url)
@@ -70,6 +75,27 @@ class HttpTests(unittest.TestCase):
     def test_authenticated_health(self):
         token = base64.b64encode(b"user:secret").decode(); request = urllib.request.Request(self.url, headers={"Authorization": "Basic " + token})
         with urllib.request.urlopen(request) as response: self.assertEqual(json.load(response)["status"], "ok")
+    def request(self, suffix):
+        token = base64.b64encode(b"user:secret").decode()
+        return urllib.request.Request(self.url.rsplit("/", 1)[0] + suffix, headers={"Authorization": "Basic " + token})
+    def test_tree_file_search_and_sha256(self):
+        prefix = f"/repositories/{self.repository_id}"
+        with urllib.request.urlopen(self.request(prefix + "/tree")) as response:
+            self.assertEqual([entry["path"] for entry in json.load(response)["entries"]], ["lib", "README.md"])
+        with urllib.request.urlopen(self.request(prefix + "/file?path=README.md")) as response:
+            body = json.load(response); self.assertEqual(body["content"].replace("\r\n", "\n"), "Hub documentation\n")
+        with urllib.request.urlopen(self.request(prefix + "/sha256?path=README.md")) as response:
+            self.assertEqual(json.load(response)["sha256"], body["sha256"])
+        with urllib.request.urlopen(self.request(prefix + "/search?q=target")) as response:
+            self.assertEqual(json.load(response)["matches"][0]["path"], "lib/app.py")
+    def test_archive_contains_cached_files(self):
+        with urllib.request.urlopen(self.request(f"/repositories/{self.repository_id}/archive")) as response:
+            with zipfile.ZipFile(io.BytesIO(response.read())) as exported:
+                self.assertEqual(sorted(exported.namelist()), ["README.md", "lib/app.py"])
+    def test_api_rejects_path_traversal(self):
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(self.request(f"/repositories/{self.repository_id}/file?path=..%2FREADME.md"))
+        caught.exception.close(); self.assertEqual(caught.exception.code, 400)
 
 
 if __name__ == "__main__": unittest.main()
