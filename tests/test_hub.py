@@ -88,6 +88,11 @@ class HttpTests(unittest.TestCase):
     def test_authenticated_health(self):
         token = base64.b64encode(b"user:secret").decode(); request = urllib.request.Request(self.url, headers={"Authorization": "Basic " + token})
         with urllib.request.urlopen(request) as response: self.assertEqual(json.load(response)["status"], "ok")
+    def test_authenticated_root(self):
+        request = self.request("/")
+        request.full_url = self.url.split("/v1/")[0] + "/"
+        with urllib.request.urlopen(request) as response:
+            body = json.load(response); self.assertEqual(body["service"], "github-download-hub")
     def test_authenticated_cache_stats(self):
         with urllib.request.urlopen(self.request("/cache")) as response:
             body = json.load(response); self.assertEqual(body["entries"], 1); self.assertGreater(body["bytes"], 0)

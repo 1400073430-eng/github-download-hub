@@ -330,6 +330,9 @@ class Handler(BaseHTTPRequestHandler):
             parts = parsed.path.split("/")
             if parsed.path == "/v1/health": self._json(200, {"status": "ok"}); return
             if parsed.path == "/v1/cache": self._json(200, self.cache.stats()); return
+            if parsed.path == "/":
+                self._json(200, {"service": "github-download-hub", "version": "0.2", "read_only": True,
+                                 "endpoints": ["/v1/health", "/v1/cache", "/v1/repositories"]}); return
             if len(parts) != 5 or parts[:3] != ["", "v1", "repositories"]: raise HubError(404, "not found")
             root = self.cache.root(parts[3]); action = parts[4]
             path = query.get("path", [""])[0]
