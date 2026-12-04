@@ -104,4 +104,8 @@ The tests use local in-memory archives and a loopback server. They do not perfor
 
 ## Security notes and limitations
 
-The archive limits are enforced before and during download, and archive members are checked before extraction. Any artifact already available in GitHub's archive endpoint can still consume GitHub bandwidth before a streaming threshold terminates it. The cache has a TTL but does not yet provide global eviction, per-client rate limiting, audit logs, GitHub API authentication, private-repository support, or a process-level disk quota. Treat V0.2 as a tested baseline, not a production approval.
+Archive download rejects redirects and environment proxies. Requests run sequentially so cache eviction cannot overlap an active HTTP reader. Client sockets have a 15-second timeout; download reads have a 30-second socket timeout and a 120-second elapsed-time check between chunks (this is not a hard process deadline). Search reads at most 8 MiB in total; SHA-256 uses streaming reads. Cache eviction removes expired entries and then oldest refreshed entries after a successful acquisition. Temporary downloads require additional free disk space beyond the cache capacity.
+
+This version targets a small trusted VPN user group. It does not implement per-client rate limiting, audit logs, private repositories, or OS disk quotas. A long download blocks other API operations. Linux service, firewall, VPN isolation, sustained load and restart recovery require target-environment validation.
+
+Optional real network test: `python tests/network_smoke.py`. It downloads this public repository to a temporary directory and checks extraction and a cache hit.

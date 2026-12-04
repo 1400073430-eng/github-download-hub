@@ -10,7 +10,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from github_download_hub import Cache, HubError, Settings, build_server, parse_repository, safe_relative_path, validate_ref
+from github_download_hub import Cache, HubError, NoRedirect, Settings, build_server, parse_repository, safe_relative_path, validate_ref
 
 
 class FakeResponse:
@@ -28,12 +28,17 @@ def archive(files: dict[str, bytes]) -> bytes:
 
 
 class ValidationTests(unittest.TestCase):
+    def test_redirect_is_rejected_before_following(self):
+        with self.assertRaises(HubError):
+            NoRedirect().redirect_request(None, None, 302, "Found", {}, "http://127.0.0.1/secret")
     def test_repository_accepts_only_github(self): self.assertEqual(parse_repository("https://github.com/o/r.git"), ("o", "r"))
     def test_repository_rejects_ssrf_host(self):
         with self.assertRaises(HubError): parse_repository("http://127.0.0.1/private")
     def test_path_rejects_traversal_and_windows(self):
-        for path in ("../x", "/x", "a\\b", "a/./b"):
+        for path in ("../x", "/x", "a\\b", "a/./b", "C:/secret", "file:stream", "bad\0name"):
             with self.assertRaises(HubError): safe_relative_path(path)
+    def test_repository_rejects_non_string(self):
+        with self.assertRaises(HubError): parse_repository(None)
     def test_ref_rejects_traversal(self):
         with self.assertRaises(HubError): validate_ref("../../main")
 
@@ -43,16 +48,16 @@ class CacheTests(unittest.TestCase):
     def tearDown(self): self.temp.cleanup()
     def test_fetch_extracts_and_caches_github_archive(self):
         data = archive({"o-r-main/README.md": b"hello", "o-r-main/lib/a.py": b"print('x')"})
-        with patch("urllib.request.urlopen", return_value=FakeResponse(data, {"Content-Length": str(len(data))})) as request:
+        with patch("github_download_hub.open_archive", return_value=FakeResponse(data, {"Content-Length": str(len(data))})) as request:
             result = self.cache.fetch("https://github.com/o/r", "main")
         self.assertTrue((self.cache.root(result["id"]) / "lib/a.py").is_file()); self.assertIn("codeload.github.com/o/r", request.call_args.args[0].full_url)
     def test_fetch_rejects_oversized_download(self):
-        with patch("urllib.request.urlopen", return_value=FakeResponse(b"x", {"Content-Length": "999999"})):
+        with patch("github_download_hub.open_archive", return_value=FakeResponse(b"x", {"Content-Length": "999999"})):
             with self.assertRaises(HubError) as caught: self.cache.fetch("https://github.com/o/r", "main")
         self.assertEqual(caught.exception.status, 413)
     def test_fetch_rejects_archive_traversal(self):
         data = archive({"o-r-main/../../escape": b"bad"})
-        with patch("urllib.request.urlopen", return_value=FakeResponse(data)):
+        with patch("github_download_hub.open_archive", return_value=FakeResponse(data)):
             with self.assertRaises(HubError): self.cache.fetch("https://github.com/o/r", "main")
     def test_cleanup_evicts_expired_entry(self):
         old = self.cache.settings.cache_dir / ("a" * 24)

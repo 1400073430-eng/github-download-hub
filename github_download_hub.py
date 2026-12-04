@@ -18,7 +18,7 @@ import urllib.request
 import zipfile
 from dataclasses import dataclass
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -32,6 +32,17 @@ class HubError(Exception):
         super().__init__(message)
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HubError(502, "archive redirects are not permitted")
+
+
+def open_archive(request):
+    # Ignore environment proxies and reject every redirect before another host is contacted.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    return opener.open(request, timeout=30)
+
+
 @dataclass(frozen=True)
 class Settings:
     cache_dir: Path
@@ -41,12 +52,15 @@ class Settings:
     max_files: int = 10_000
     max_read_bytes: int = 1 * 1024 * 1024
     max_search_files: int = 500
+    max_search_bytes: int = 8 * 1024 * 1024
     max_zip_bytes: int = 128 * 1024 * 1024
     cache_ttl_seconds: int = 3600
 
 
 def parse_repository(value: str) -> tuple[str, str]:
     """Accept only a normal github.com owner/repository URL, never arbitrary hosts."""
+    if not isinstance(value, str):
+        raise HubError(400, "repository must be a string")
     normalized = value.strip()
     if normalized.endswith(".git"):
         normalized = normalized[:-4]
@@ -65,7 +79,7 @@ def validate_ref(value: str) -> str:
 def safe_relative_path(value: str) -> Path:
     if not isinstance(value, str) or not value or "\\" in value:
         raise HubError(400, "path must be a non-empty POSIX relative path")
-    if any(part in ("", ".", "..") for part in value.split("/")):
+    if ":" in value or "\0" in value or any(part in ("", ".", "..") for part in value.split("/")):
         raise HubError(400, "unsafe path")
     posix = PurePosixPath(value)
     if posix.is_absolute() or ".." in posix.parts or "." in posix.parts:
@@ -74,12 +88,15 @@ def safe_relative_path(value: str) -> Path:
 
 
 def bounded_copy(response: Any, target: Path, maximum: int) -> int:
+    deadline = time.monotonic() + 120
     length = response.headers.get("Content-Length")
     if length and (not length.isdigit() or int(length) > maximum):
         raise HubError(413, "remote archive exceeds download limit")
     total = 0
     with target.open("wb") as out:
         while chunk := response.read(64 * 1024):
+            if time.monotonic() > deadline:
+                raise HubError(504, "archive download deadline exceeded")
             total += len(chunk)
             if total > maximum:
                 raise HubError(413, "remote archive exceeds download limit")
@@ -125,13 +142,13 @@ class Cache:
             for directory, modified, size in entries:
                 if directory.name == protected_id or now - modified < self.settings.cache_ttl_seconds:
                     continue
-                shutil.rmtree(directory, ignore_errors=True)
+                shutil.rmtree(directory)
                 total -= size; removed += 1
             if total > self.settings.max_cache_bytes:
                 for directory, _, size in sorted(self._entries(), key=lambda entry: entry[1]):
                     if directory.name == protected_id:
                         continue
-                    shutil.rmtree(directory, ignore_errors=True)
+                    shutil.rmtree(directory)
                     total -= size; removed += 1
                     if total <= self.settings.max_cache_bytes:
                         break
@@ -166,7 +183,7 @@ class Cache:
                 url = f"https://codeload.github.com/{owner}/{repo}/zip/{quoted_ref}"
                 request = urllib.request.Request(url, headers={"User-Agent": "github-download-hub/0.2", "Accept": "application/zip"})
                 try:
-                    with urllib.request.urlopen(request, timeout=30) as response:
+                    with open_archive(request) as response:
                         bounded_copy(response, archive, self.settings.max_download_bytes)
                 except urllib.error.HTTPError as exc:
                     raise HubError(404 if exc.code == 404 else 502, "GitHub archive request failed") from exc
@@ -198,6 +215,10 @@ class Cache:
                 member = PurePosixPath(info.filename)
                 if member.is_absolute() or ".." in member.parts or not member.parts:
                     raise HubError(422, "unsafe archive member")
+                try:
+                    safe_relative_path(info.filename.rstrip("/"))
+                except HubError as exc:
+                    raise HubError(422, "unsafe archive member") from exc
                 if info.is_dir():
                     continue
                 # Unix symlink mode encoded by Info-ZIP; do not materialize links.
@@ -252,6 +273,10 @@ class Handler(BaseHTTPRequestHandler):
 
     server_version = "GitHubDownloadHub/0.2"
 
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(15)
+
     def log_message(self, format: str, *args: object) -> None:  # avoid logging credentials/query content
         return
 
@@ -264,7 +289,7 @@ class Handler(BaseHTTPRequestHandler):
             username, password = decoded.split(":", 1)
         except (ValueError, UnicodeDecodeError):
             return False
-        return hmac.compare_digest(username, self.username) and hmac.compare_digest(password, self.password)
+        return hmac.compare_digest(username.encode(), self.username.encode()) and hmac.compare_digest(password.encode(), self.password.encode())
 
     def _json(self, status: int, data: Any) -> None:
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
@@ -291,6 +316,7 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
             if size <= 0 or size > 4096: raise HubError(400, "invalid request body")
             data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict): raise HubError(400, "JSON body must be an object")
             result = self.cache.fetch(data.get("repository", ""), data.get("ref", "HEAD"))
             self._json(201, result)
         except (json.JSONDecodeError, ValueError, TypeError): self._error(HubError(400, "invalid JSON request"))
@@ -304,7 +330,7 @@ class Handler(BaseHTTPRequestHandler):
             parts = parsed.path.split("/")
             if parsed.path == "/v1/health": self._json(200, {"status": "ok"}); return
             if parsed.path == "/v1/cache": self._json(200, self.cache.stats()); return
-            if len(parts) < 5 or parts[:3] != ["", "v1", "repositories"]: raise HubError(404, "not found")
+            if len(parts) != 5 or parts[:3] != ["", "v1", "repositories"]: raise HubError(404, "not found")
             root = self.cache.root(parts[3]); action = parts[4]
             path = query.get("path", [""])[0]
             if action == "tree": self._json(200, {"entries": directory_tree(root, path)}); return
@@ -315,7 +341,11 @@ class Handler(BaseHTTPRequestHandler):
                 if b"\0" in raw: raise HubError(415, "binary files cannot be read")
                 self._json(200, {"path": path, "sha256": hashlib.sha256(raw).hexdigest(), "content": raw.decode("utf-8")}); return
             if action == "sha256":
-                source = file_for(root, path); self._json(200, {"path": path, "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}); return
+                source = file_for(root, path)
+                digest = hashlib.sha256()
+                with source.open("rb") as incoming:
+                    while chunk := incoming.read(64 * 1024): digest.update(chunk)
+                self._json(200, {"path": path, "sha256": digest.hexdigest()}); return
             if action == "search": self._search(root, query); return
             if action == "archive": self._archive(root, parts[3]); return
             raise HubError(404, "not found")
@@ -327,11 +357,13 @@ class Handler(BaseHTTPRequestHandler):
         if not needle or len(needle) > 200: raise HubError(400, "q must be 1-200 characters")
         base = root if not query.get("path", [""])[0] else root / safe_relative_path(query["path"][0])
         if not base.is_dir(): raise HubError(404, "directory not found")
-        results, inspected = [], 0
+        results, inspected, scanned_bytes = [], 0, 0
         for source in base.rglob("*"):
             if inspected >= self.cache.settings.max_search_files: break
             if not source.is_file() or source.is_symlink() or source.stat().st_size > self.cache.settings.max_read_bytes: continue
             inspected += 1
+            scanned_bytes += source.stat().st_size
+            if scanned_bytes > self.cache.settings.max_search_bytes: break
             raw = source.read_bytes()
             if b"\0" in raw: continue
             try: lines = raw.decode("utf-8").splitlines()
@@ -340,7 +372,7 @@ class Handler(BaseHTTPRequestHandler):
                 if needle.casefold() in line.casefold():
                     results.append({"path": source.relative_to(root).as_posix(), "line": number, "text": line[:1000]})
                     if len(results) >= 100: self._json(200, {"matches": results, "truncated": True}); return
-        self._json(200, {"matches": results, "truncated": inspected >= self.cache.settings.max_search_files})
+        self._json(200, {"matches": results, "truncated": inspected >= self.cache.settings.max_search_files or scanned_bytes > self.cache.settings.max_search_bytes})
 
     def _archive(self, root: Path, repository_id: str) -> None:
         output = io.BytesIO()
@@ -350,15 +382,17 @@ class Handler(BaseHTTPRequestHandler):
                     archive.write(source, source.relative_to(root).as_posix())
                     if output.tell() > self.cache.settings.max_zip_bytes: raise HubError(413, "ZIP export exceeds limit")
         body = output.getvalue()
+        if len(body) > self.cache.settings.max_zip_bytes: raise HubError(413, "ZIP export exceeds limit")
         self.send_response(200); self.send_header("Content-Type", "application/zip")
         self.send_header("Content-Length", str(len(body))); self.send_header("Content-Disposition", f'attachment; filename="{repository_id}.zip"')
         self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(body)
 
 
-def build_server(host: str, port: int, settings: Settings, username: str, password: str) -> ThreadingHTTPServer:
+def build_server(host: str, port: int, settings: Settings, username: str, password: str) -> HTTPServer:
     if not username or not password: raise ValueError("GDH_USER and GDH_PASSWORD are required")
-    Handler.cache, Handler.username, Handler.password = Cache(settings), username, password
-    return ThreadingHTTPServer((host, port), Handler)
+    handler = type("ConfiguredHandler", (Handler,), {"cache": Cache(settings), "username": username, "password": password})
+    # Process one operation at a time: eviction cannot remove an active reader's files.
+    return HTTPServer((host, port), handler)
 
 
 def main() -> None:

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Added cache capacity statistics and eviction after archive acquisition.
+- Rejected Windows drive/alternate-stream paths and NUL characters in paths and archives.
+- Return a client error for non-object JSON bodies and non-string repositories.
+- Isolated credentials and cache state between independently constructed HTTP servers.
+
 ## 0.2.0 - 2026-12-04
 
 - Rebuilt the standalone baseline around an authenticated, read-only HTTP API.

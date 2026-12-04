@@ -1,0 +1,23 @@
+[Unit]
+Description=GitHub Download Hub (OpenVPN private network)
+After=network-online.target openvpn-server@server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=githubhub
+Group=githubhub
+WorkingDirectory=/opt/github-download-hub
+EnvironmentFile=/etc/github-download-hub.env
+ExecStart=/usr/bin/python3 /opt/github-download-hub/github_download_hub.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/github-download-hub
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
